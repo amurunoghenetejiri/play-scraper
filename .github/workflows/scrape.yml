@@ -1,0 +1,35 @@
+name: scrape
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: Site base, example https://example.com
+        required: true
+      search_path:
+        description: Search path, use {query} if needed
+        required: true
+        default: /search
+      query:
+        required: true
+        default: moana
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm init -y && npm install puppeteer
+      - run: node play.mjs
+        env:
+          BASE_URL: ${{ inputs.base_url }}
+          SEARCH_PATH: ${{ inputs.search_path }}
+          QUERY: ${{ inputs.query }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diagnostics
+          path: diagnostics.json
+          if-no-files-found: ignore
