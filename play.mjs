@@ -4,6 +4,7 @@ import fs from "fs";
 const base = process.env.BASE_URL.replace(/\/$/, "");
 const searchPath = process.env.SEARCH_PATH || "/search";
 const query = process.env.QUERY || "moana";
+const slug = query.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 const networkMedia = [];
 const responseTypes = {};
 
@@ -52,8 +53,18 @@ async function inspect(label) {
   return frames;
 }
 
+async function tryPlay() {
+  await page.evaluate(() => {
+    const el = [...document.querySelectorAll("button, a, div")]
+      .find(e => /^(play|watch now|watch)$/i.test((e.innerText || "").trim()));
+    el?.click();
+    document.querySelector("video")?.play().catch(() => {});
+  }).catch(() => {});
+  await new Promise(r => setTimeout(r, 8000));
+}
+
 let searchUrl = searchPath.includes("{query}")
-  ? base + searchPath.replace("{query}", encodeURIComponent(query))
+  ? base + searchPath.replace("{query}", slug)
   : base + searchPath;
 
 console.log("Opening:", searchUrl);
@@ -70,36 +81,45 @@ if (!searchPath.includes("{query}")) {
   }
 }
 
-const results = await page.evaluate((q) => {
-  const bad = /^(home|movies|tv|series|genre|login|sign|search|menu)$/i;
+const results = await page.evaluate((q, s) => {
+  const badText = /^(home|movies|tv|series|tv series|genre|genres|login|sign in|search|menu|anime|shorts|trending|latest|downloads|upload movie)$/i;
+  const badPath = /\/(tv-series|anime|shorts|trending|latest|genres|downloads|upload|login|search)\/?$/i;
   const seen = new Set();
   return [...document.querySelectorAll("a[href]")]
     .map(a => ({ text: (a.innerText || a.title || "").trim().replace(/\s+/g, " "), href: a.href }))
-    .filter(x => x.text.length > 2 && x.href.startsWith(location.origin) && !bad.test(x.text))
+    .filter(x => x.text.length > 2 && x.href.startsWith(location.origin))
+    .filter(x => !badText.test(x.text) && !badPath.test(new URL(x.href).pathname))
+    .filter(x => x.href !== location.href)
     .filter(x => !seen.has(x.href) && seen.add(x.href))
-    .sort((a, b) => (b.text.toLowerCase().includes(q.toLowerCase()) - a.text.toLowerCase().includes(q.toLowerCase())))
+    .sort((a, b) => {
+      const score = x =>
+        (x.text.toLowerCase().includes(q.toLowerCase()) ? 2 : 0) +
+        (x.href.toLowerCase().includes(s) ? 1 : 0);
+      return score(b) - score(a);
+    })
     .slice(0, 30);
-}, query);
+}, query, slug);
 
 console.log("RESULTS:", JSON.stringify(results, null, 2));
 const searchFrames = await inspect("SEARCH PAGE:");
 let movieFrames = [];
 
-if (results[0]) {
+// If media already found on browse/search page, that page itself may be the player
+if (networkMedia.length === 0) await tryPlay();
+
+if (results[0] && networkMedia.length === 0) {
   console.log("Opening first result:", results[0].href);
-  await page.goto(results[0].href, { waitUntil: "domcontentloaded", timeout: 60000 }).catch(e => console.log(e.message));
+  await page.goto(results[0].href, { waitUntil: "domcontentloaded", timeout: 60000 })
+    .catch(e => console.log(e.message));
   await new Promise(r => setTimeout(r, 8000));
-  // try click play-like buttons
-  await page.evaluate(() => {
-    const el = [...document.querySelectorAll("button, a, div")].find(e => /^(play|watch now|watch)$/i.test((e.innerText || "").trim()));
-    el?.click();
-  }).catch(() => {});
-  await new Promise(r => setTimeout(r, 8000));
+  await tryPlay();
   movieFrames = await inspect("MOVIE PAGE:");
+} else {
+  movieFrames = await inspect("CURRENT PAGE:");
 }
 
 fs.writeFileSync("diagnostics.json", JSON.stringify({
-  testedAt: new Date().toISOString(), base, searchPath, query,
+  testedAt: new Date().toISOString(), base, searchPath, query, slug,
   finalUrl: page.url(), results, searchFrames, movieFrames, responseTypes, networkMedia
 }, null, 2));
 
