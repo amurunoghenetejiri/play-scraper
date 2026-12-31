@@ -24,51 +24,96 @@ page.on("response", response => {
   const isMedia = /\.(m3u8|mpd|mp4|webm|vtt|srt)(\?|$)/i.test(url) ||
     type.includes("mpegurl") || type.includes("dash+xml") ||
     type.startsWith("video/") || type.includes("text/vtt");
-  if (!isMedia) return;
+  if (!isMedia || networkMedia.some(m => m.url === url)) return;
   networkMedia.push({
     url, status: response.status(), contentType: type,
     frameUrl: response.frame()?.url() || null,
     requestHeaders: response.request().headers(),
     time: new Date().toISOString()
   });
-  console.log("MEDIA:", response.status(), type, url.slice(0, 180));
+  console.log("MEDIA GRABBED:", response.status(), type, url.slice(0, 180));
 });
 
-async function inspect(label) {
-  const frames = [];
-  for (const frame of page.frames()) {
-    try {
-      const data = await frame.evaluate(() => ({
-        url: location.href,
-        title: document.title,
-        bodyText: (document.body?.innerText || "").trim().replace(/\n+/g, " | ").slice(0, 1200),
-        cloudflare: /just a moment|checking your browser/i.test(document.body?.innerText || ""),
-        videos: [...document.querySelectorAll("video")].map(v => ({ src: v.src, currentSrc: v.currentSrc, poster: v.poster })),
-        sources: [...document.querySelectorAll("source")].map(s => s.src),
-        iframes: [...document.querySelectorAll("iframe")].map(f => f.src),
-        buttons: [...document.querySelectorAll("button, a, [role='button']")]
-          .map(e => ({
-            text: (e.innerText || "").trim().replace(/\s+/g, " ").slice(0, 80),
-            aria: e.getAttribute("aria-label") || "",
-            href: e.href || ""
-          }))
-          .filter(x => x.text || x.aria)
-          .slice(0, 40)
-      }));
-      frames.push(data);
-    } catch (e) {
-      frames.push({ url: frame.url(), error: String(e).slice(0, 200) });
-    }
-  }
-  console.log(label, JSON.stringify(frames, null, 2));
-  return frames;
+async function pageState() {
+  return page.evaluate(() => {
+    const text = (document.body?.innerText || "").trim();
+    const v = document.querySelector("video");
+    if (v) { v.muted = true; v.play().catch(() => {}); }
+    return {
+      text: text.replace(/\n+/g, " | ").slice(0, 800),
+      searching: /searching|loading|scraping|finding source/i.test(text),
+      failed: /no sources|failed|error|not found|unavailable|could not/i.test(text),
+      blank: text.length < 20,
+      hasVideo: !!v,
+      videoSrc: v?.currentSrc || "",
+      readyState: v?.readyState || 0,
+      buttons: [...document.querySelectorAll("button, a, [role='button']")]
+        .map(e => (e.innerText || e.getAttribute("aria-label") || "").trim())
+        .filter(Boolean).slice(0, 30)
+    };
+  }).catch(() => ({ text: "", searching: false, failed: false, blank: true, hasVideo: false, buttons: [] }));
 }
 
-async function waitForMedia(seconds) {
-  for (let i = 0; i < seconds; i++) {
+async function inspect(label) {
+  const s = await pageState();
+  console.log(label, JSON.stringify(s, null, 2));
+  return s;
+}
+
+async function clickRefresh() {
+  return page.evaluate(() => {
+    const el = [...document.querySelectorAll("button, a, [role='button']")]
+      .find(e => ((e.innerText || "") + " " + (e.getAttribute("aria-label") || "")).trim().toLowerCase() === "refresh");
+    if (el) { el.click(); return true; }
+    return false;
+  }).catch(() => false);
+}
+
+// Wait while sources searching, refresh only on fail/blank/timeout, stop when playback link grabbed
+async function waitPlaybackWithRefresh(maxAttempts = 6) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    console.log(`\n--- Attempt ${attempt}/${maxAttempts} ---`);
+    let lastText = "";
+    let sameTextSeconds = 0;
+
+    for (let sec = 0; sec < 60; sec++) {
+      if (networkMedia.length) return true;
+      const s = await pageState();
+      if (networkMedia.length) return true;
+
+      if (s.text !== lastText) {
+        console.log(`[${sec}s]`, s.text.slice(0, 220));
+        lastText = s.text;
+        sameTextSeconds = 0;
+      } else {
+        sameTextSeconds++;
+      }
+
+      // Still searching sources, wait, do not refresh
+      if (s.searching && sameTextSeconds < 45) { await sleep(2000); sec++; continue; }
+
+      // Sources failed or page blank, refresh now
+      if ((s.failed || s.blank) && sec > 5) {
+        console.log("Sources failed/blank, refreshing...");
+        break;
+      }
+
+      // Stuck same screen too long, refresh
+      if (sameTextSeconds >= 45) {
+        console.log("Stuck too long, refreshing...");
+        break;
+      }
+
+      await sleep(2000); sec++;
+    }
+
     if (networkMedia.length) return true;
-    await page.evaluate(() => document.querySelector("video")?.play().catch(() => {})).catch(() => {});
-    await sleep(1000);
+    if (attempt < maxAttempts) {
+      const clicked = await clickRefresh();
+      console.log("Refresh clicked:", clicked);
+      if (!clicked) await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
+      await sleep(5000);
+    }
   }
   return networkMedia.length > 0;
 }
@@ -116,24 +161,34 @@ const results = await page.evaluate((q, s) => {
 }, query, slug);
 
 console.log("RESULTS:", JSON.stringify(results, null, 2));
-const searchFrames = await inspect("SEARCH PAGE:");
-let movieFrames = [];
+const searchState = await inspect("SEARCH PAGE:");
+let movieState = null;
 
 if (results[0]) {
   console.log("Opening first result:", results[0].href);
   await page.goto(results[0].href, { waitUntil: "domcontentloaded", timeout: 60000 })
     .catch(e => console.log(e.message));
-  await sleep(8000);
-  movieFrames = await inspect("MOVIE PAGE BEFORE WAIT:");
-  console.log("Waiting for media up to 45s...");
-  await waitForMedia(45);
-  movieFrames = await inspect("MOVIE PAGE AFTER WAIT:");
+  await sleep(4000);
+
+  if (networkMedia.length) {
+    console.log("Direct media already found, d4 style, no refresh needed.");
+  } else {
+    await waitPlaybackWithRefresh(6);
+  }
+  movieState = await inspect("FINAL MOVIE PAGE:");
 }
 
 fs.writeFileSync("diagnostics.json", JSON.stringify({
   testedAt: new Date().toISOString(), base, searchPath, query, slug,
-  finalUrl: page.url(), results, searchFrames, movieFrames, responseTypes, networkMedia
+  finalUrl: page.url(), results, searchState, movieState, responseTypes, networkMedia
 }, null, 2));
 
+console.log("\n===== FINAL LINKS =====");
+if (!networkMedia.length) console.log("No media link found after all attempts");
+networkMedia.forEach((m, i) => {
+  console.log(`${i + 1}. [${m.status}] ${m.contentType}`);
+  console.log(m.url);
+});
+console.log("=======================");
 console.log("DONE. Media found:", networkMedia.length);
 await browser.close();
